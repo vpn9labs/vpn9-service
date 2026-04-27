@@ -21,3 +21,6 @@ Cargo.lock
 # Alpine build artifacts
 alpine-build/artifacts/
 .env
+.env.local
+.env.tls
+certs/

@@ -5,9 +5,7 @@ use tracing::{error, info};
 use vpn9_core::control_plane::control_plane_server::ControlPlaneServer;
 
 use crate::config::Config;
-use crate::device_registry::DeviceRegistry;
-use crate::keystore::StrongBoxKeystore;
-use crate::service::VPN9ControlPlane;
+use crate::service::{ControlPlaneDeps, VPN9ControlPlane};
 
 /// TLS server configuration and startup logic
 #[derive(Debug)]
@@ -52,37 +50,8 @@ impl TlsServer {
             "TLS certificate and private key loaded successfully"
         );
 
-        // Initialize device registry (Redis) and start background polling
-        let registry =
-            std::sync::Arc::new(DeviceRegistry::new(&self.config.redis_url).await.map_err(
-                |e| {
-                    format!(
-                        "Failed to connect to Redis at {}: {}",
-                        self.config.redis_url, e
-                    )
-                },
-            )?);
-        registry
-            .full_sync()
-            .await
-            .map_err(|e| format!("Failed initial device registry sync: {e}"))?;
-        registry
-            .clone()
-            .start_polling(self.config.registry_poll_interval_secs);
-
-        // Create the control plane service with registry
-        let keystore = std::sync::Arc::new(
-            StrongBoxKeystore::from_env(&self.config.redis_url)
-                .await
-                .map_err(|e| format!("Failed to initialize keystore: {e}"))?,
-        );
-
-        // Create the control plane service with registry + keystore
-        let control_plane = VPN9ControlPlane::new_with_registry_and_keystore(
-            self.config.clone(),
-            registry,
-            keystore,
-        );
+        let deps = ControlPlaneDeps::for_production(self.config.clone()).await?;
+        let control_plane = VPN9ControlPlane::from_deps(deps);
 
         info!("VPN9 Control Plane server starting...");
         let server = match Server::builder().tls_config(tls_config) {
