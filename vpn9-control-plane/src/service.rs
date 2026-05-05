@@ -4,25 +4,36 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use tracing::info;
 
-use vpn9_core::control_plane::control_plane_server::ControlPlane;
 use vpn9_core::control_plane::{
     AgentSubscriptionMessage, AgentSubscriptionRequest, HealthAck, HealthResponse,
+    control_plane_server::ControlPlane,
 };
 
 use crate::agent_manager::AgentManager;
 use crate::config::Config;
 use crate::device_registry::DeviceRegistry;
-use crate::key_manager::AgentKeys;
 use crate::keystore::StrongBoxKeystore;
 
-/// Main VPN9 Control Plane service that implements the gRPC interface
-pub struct VPN9ControlPlane {
-    config: Config,
-    agent_manager: AgentManager,
-    registry: Option<Arc<DeviceRegistry>>,
+#[derive(Debug, thiserror::Error)]
+pub enum ControlPlaneError {
+    #[error("Failed to connect to Redis at {url}: {source}")]
+    RegistryConnect {
+        url: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
+    #[error("Failed initial device registry sync: {source}")]
+    RegistrySync {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
+    #[error("Failed to initialize keystore: {source}")]
+    Keystore {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
-pub struct ControlPlaneDeps {
+pub(crate) struct ControlPlaneDeps {
     config: Config,
     registry: Option<Arc<DeviceRegistry>>,
     keystore: Option<Arc<StrongBoxKeystore>>,
@@ -30,7 +41,7 @@ pub struct ControlPlaneDeps {
 }
 
 impl ControlPlaneDeps {
-    pub fn new(config: Config) -> Self {
+    fn new(config: Config) -> Self {
         Self {
             config,
             registry: None,
@@ -39,7 +50,7 @@ impl ControlPlaneDeps {
         }
     }
 
-    pub async fn for_production(config: Config) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(crate) async fn for_production(config: Config) -> Result<Self, ControlPlaneError> {
         let registry = initialize_registry(&config).await?;
         let keystore = initialize_keystore(&config).await?;
 
@@ -48,47 +59,28 @@ impl ControlPlaneDeps {
             .with_keystore(keystore))
     }
 
-    pub fn with_registry(mut self, registry: Arc<DeviceRegistry>) -> Self {
+    fn with_registry(mut self, registry: Arc<DeviceRegistry>) -> Self {
         self.registry = Some(registry);
         self
     }
 
-    pub fn with_keystore(mut self, keystore: Arc<StrongBoxKeystore>) -> Self {
+    fn with_keystore(mut self, keystore: Arc<StrongBoxKeystore>) -> Self {
         self.keystore = Some(keystore);
         self
     }
 
-    pub fn with_cleanup(mut self, start_cleanup: bool) -> Self {
+    #[cfg(test)]
+    fn with_cleanup(mut self, start_cleanup: bool) -> Self {
         self.start_cleanup = start_cleanup;
         self
     }
 }
 
-async fn initialize_registry(
-    config: &Config,
-) -> Result<Arc<DeviceRegistry>, Box<dyn std::error::Error>> {
-    let registry = Arc::new(
-        DeviceRegistry::new(&config.redis_url)
-            .await
-            .map_err(|e| format!("Failed to connect to Redis at {}: {}", config.redis_url, e))?,
-    );
-    registry
-        .full_sync()
-        .await
-        .map_err(|e| format!("Failed initial device registry sync: {e}"))?;
-    registry
-        .clone()
-        .start_polling(config.registry_poll_interval_secs);
-    Ok(registry)
-}
-
-async fn initialize_keystore(
-    config: &Config,
-) -> Result<Arc<StrongBoxKeystore>, Box<dyn std::error::Error>> {
-    StrongBoxKeystore::from_env(&config.redis_url)
-        .await
-        .map(Arc::new)
-        .map_err(|e| format!("Failed to initialize keystore: {e}").into())
+/// Main VPN9 Control Plane service that implements the gRPC interface
+pub struct VPN9ControlPlane {
+    config: Config,
+    agent_manager: AgentManager,
+    registry: Option<Arc<DeviceRegistry>>,
 }
 
 impl VPN9ControlPlane {
@@ -97,25 +89,7 @@ impl VPN9ControlPlane {
         Self::from_deps(ControlPlaneDeps::new(config))
     }
 
-    /// Preferred constructor: inject initialized device registry
-    pub fn new_with_registry(config: Config, registry: Arc<DeviceRegistry>) -> Self {
-        Self::from_deps(ControlPlaneDeps::new(config).with_registry(registry))
-    }
-
-    /// Preferred constructor: with registry and keystore
-    pub fn new_with_registry_and_keystore(
-        config: Config,
-        registry: Arc<DeviceRegistry>,
-        keystore: Arc<StrongBoxKeystore>,
-    ) -> Self {
-        Self::from_deps(
-            ControlPlaneDeps::new(config)
-                .with_registry(registry)
-                .with_keystore(keystore),
-        )
-    }
-
-    pub fn from_deps(deps: ControlPlaneDeps) -> Self {
+    pub(crate) fn from_deps(deps: ControlPlaneDeps) -> Self {
         info!(
             version = %deps.config.current_version,
             registry_enabled = deps.registry.is_some(),
@@ -148,13 +122,9 @@ impl VPN9ControlPlane {
         self.agent_manager.list_registered_agents()
     }
 
-    /// Get WireGuard keys for a specific agent
-    pub fn get_agent_keys(&self, agent_id: &str) -> Option<AgentKeys> {
-        self.agent_manager.get_agent_keys(agent_id)
-    }
-
     /// Get agent statistics
-    pub fn get_agent_stats(&self) -> crate::agent_manager::AgentStats {
+    #[cfg(test)]
+    pub(crate) fn get_agent_stats(&self) -> crate::agent_manager::AgentStats {
         self.agent_manager.get_agent_stats()
     }
 
@@ -192,9 +162,36 @@ impl ControlPlane for VPN9ControlPlane {
     }
 }
 
+async fn initialize_registry(config: &Config) -> Result<Arc<DeviceRegistry>, ControlPlaneError> {
+    let registry = Arc::new(
+        DeviceRegistry::new(&config.redis_url)
+            .await
+            .map_err(|source| ControlPlaneError::RegistryConnect {
+                url: config.redis_url.clone(),
+                source,
+            })?,
+    );
+    registry
+        .full_sync()
+        .await
+        .map_err(|source| ControlPlaneError::RegistrySync { source })?;
+    registry
+        .clone()
+        .start_polling(config.registry_poll_interval_secs);
+    Ok(registry)
+}
+
+async fn initialize_keystore(config: &Config) -> Result<Arc<StrongBoxKeystore>, ControlPlaneError> {
+    StrongBoxKeystore::from_env(&config.redis_url)
+        .await
+        .map(Arc::new)
+        .map_err(|source| ControlPlaneError::Keystore { source })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ControlPlaneDeps, VPN9ControlPlane};
+    use crate::Config;
 
     fn create_test_service() -> VPN9ControlPlane {
         let config = Config::default();
@@ -221,5 +218,6 @@ mod tests {
         let stats = service.get_agent_stats();
         assert_eq!(stats.total_agents, 0);
         assert_eq!(stats.active_agents, 0);
+        assert!(stats.registered_agents.is_empty());
     }
 }

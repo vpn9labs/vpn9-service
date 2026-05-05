@@ -4,8 +4,38 @@ use tracing::{error, info};
 
 use vpn9_core::control_plane::control_plane_server::ControlPlaneServer;
 
-use crate::config::Config;
-use crate::service::{ControlPlaneDeps, VPN9ControlPlane};
+use crate::config::{Config, ConfigError};
+use crate::service::{ControlPlaneDeps, ControlPlaneError, VPN9ControlPlane};
+
+#[derive(Debug, thiserror::Error)]
+pub enum TlsServerError {
+    #[error("Configuration is required")]
+    MissingConfig,
+
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+
+    #[error("Failed to read certificate file {path}: {source}")]
+    CertificateRead {
+        path: String,
+        source: std::io::Error,
+    },
+
+    #[error("Failed to read private key file {path}: {source}")]
+    PrivateKeyRead {
+        path: String,
+        source: std::io::Error,
+    },
+
+    #[error("Failed to initialize control-plane dependencies: {0}")]
+    Dependencies(#[from] ControlPlaneError),
+
+    #[error("TLS server transport error: {0}")]
+    Transport(#[from] tonic::transport::Error),
+
+    #[error("Failed to install default crypto provider")]
+    CryptoProvider,
+}
 
 /// TLS server configuration and startup logic
 #[derive(Debug)]
@@ -20,25 +50,25 @@ impl TlsServer {
     }
 
     /// Initialize and start the TLS server
-    pub async fn run(&self) -> Result<(), Box<dyn std::error::Error>> {
+    pub async fn run(&self) -> Result<(), TlsServerError> {
         info!(
             bind_address = %self.config.bind_address,
             "Starting VPN9 Control Plane server with TLS"
         );
 
         // Load TLS certificate and key
-        let cert = fs::read(&self.config.tls_cert_path).map_err(|e| {
-            format!(
-                "Failed to read certificate file {}: {}",
-                self.config.tls_cert_path, e
-            )
+        let cert = fs::read(&self.config.tls_cert_path).map_err(|source| {
+            TlsServerError::CertificateRead {
+                path: self.config.tls_cert_path.clone(),
+                source,
+            }
         })?;
 
-        let key = fs::read(&self.config.tls_key_path).map_err(|e| {
-            format!(
-                "Failed to read private key file {}: {}",
-                self.config.tls_key_path, e
-            )
+        let key = fs::read(&self.config.tls_key_path).map_err(|source| {
+            TlsServerError::PrivateKeyRead {
+                path: self.config.tls_key_path.clone(),
+                source,
+            }
         })?;
 
         let identity = Identity::from_pem(cert, key);
@@ -54,15 +84,11 @@ impl TlsServer {
         let control_plane = VPN9ControlPlane::from_deps(deps);
 
         info!("VPN9 Control Plane server starting...");
-        let server = match Server::builder().tls_config(tls_config) {
-            Ok(mut server_builder) => {
-                server_builder.add_service(ControlPlaneServer::new(control_plane))
-            }
-            Err(e) => {
-                error!(error = %e, "Failed to configure TLS for server");
-                return Err(e.into());
-            }
-        };
+        let mut server_builder = Server::builder().tls_config(tls_config).map_err(|source| {
+            error!(error = %source, "Failed to configure TLS for server");
+            TlsServerError::Transport(source)
+        })?;
+        let server = server_builder.add_service(ControlPlaneServer::new(control_plane));
 
         info!(
             bind_address = %self.config.bind_address,
@@ -70,29 +96,28 @@ impl TlsServer {
         );
         info!("VPN9 Control Plane server is now listening for gRPC connections");
 
-        match server.serve(self.config.bind_address).await {
-            Ok(_) => {
-                info!("Server shut down gracefully");
-            }
-            Err(e) => {
+        server
+            .serve(self.config.bind_address)
+            .await
+            .map_err(|source| {
                 error!(
-                    error = %e,
+                    error = %source,
                     bind_address = %self.config.bind_address,
                     "Server failed to start or encountered error"
                 );
-                return Err(e.into());
-            }
-        }
+                TlsServerError::Transport(source)
+            })?;
+        info!("Server shut down gracefully");
 
         info!("VPN9 Control Plane server stopped");
         Ok(())
     }
 
     /// Initialize cryptographic providers
-    pub fn init_crypto() -> Result<(), Box<dyn std::error::Error>> {
+    pub fn init_crypto() -> Result<(), TlsServerError> {
         rustls::crypto::ring::default_provider()
             .install_default()
-            .map_err(|_| "Failed to install default crypto provider")?;
+            .map_err(|_| TlsServerError::CryptoProvider)?;
         info!("Cryptographic providers initialized");
         Ok(())
     }
@@ -127,8 +152,8 @@ impl TlsServerBuilder {
     }
 
     /// Build the TLS server
-    pub fn build(self) -> Result<TlsServer, Box<dyn std::error::Error>> {
-        let config = self.config.ok_or("Configuration is required")?;
+    pub fn build(self) -> Result<TlsServer, TlsServerError> {
+        let config = self.config.ok_or(TlsServerError::MissingConfig)?;
         config.validate()?;
         Ok(TlsServer::new(config))
     }
@@ -163,12 +188,6 @@ mod tests {
     fn test_server_builder_missing_config() {
         let builder = TlsServerBuilder::new();
         let result = builder.build();
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Configuration is required")
-        );
+        assert!(matches!(result, Err(TlsServerError::MissingConfig)));
     }
 }

@@ -3,38 +3,27 @@ use std::fs;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tokio::sync::Mutex;
+use tokio::time::MissedTickBehavior;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig};
 use tonic::{Status, Streaming};
 use tracing::{debug, error, info, warn};
-
 use vpn9_core::control_plane::control_plane_client::ControlPlaneClient;
 use vpn9_core::control_plane::{
-    AgentSubscriptionMessage, AgentSubscriptionRequest, HealthResponse,
-    agent_subscription_message::Message,
+    AgentRegistration, AgentSubscriptionMessage, AgentSubscriptionRequest, HealthResponse, PeerAdd,
+    PeerRemove, agent_subscription_message::Message,
 };
-
-use tokio::sync::Mutex;
-use tokio::time::MissedTickBehavior;
 
 use crate::agent_id::AgentId;
 use crate::runtime_security::RuntimeSecurity;
 use crate::secure_system_info::{OsInfo, collect_os_info};
 use crate::version::get_version;
 use crate::wireguard_manager::{PeerSnapshot, WireGuardManager};
+use crate::{AgentError, InterfaceSpec, PeerSpec};
 
 const DEFAULT_HANDSHAKE_STALE_SECS: u64 = 180;
 const KEEPALIVE_STALE_MULTIPLIER: u64 = 3;
 const HANDSHAKE_DETECT_INTERVAL_SECS: u64 = 5;
-
-pub struct VPN9Agent {
-    agent_id: AgentId,
-    control_plane_url: String,
-    agent_version: String,
-    heartbeat_interval: Duration,
-    runtime_security: RuntimeSecurity,
-    wireguard_manager: Arc<WireGuardManager>,
-    handshake_state: Arc<Mutex<HashMap<String, PeerState>>>,
-}
 
 #[derive(Clone, Debug, Default)]
 struct PeerState {
@@ -48,6 +37,16 @@ struct PeerState {
 enum SessionAction {
     Reconnect,
     Shutdown { reason: String },
+}
+
+pub struct VPN9Agent {
+    agent_id: AgentId,
+    control_plane_url: String,
+    agent_version: String,
+    heartbeat_interval: Duration,
+    runtime_security: RuntimeSecurity,
+    wireguard_manager: Arc<WireGuardManager>,
+    handshake_state: Arc<Mutex<HashMap<String, PeerState>>>,
 }
 
 impl VPN9Agent {
@@ -73,9 +72,7 @@ impl VPN9Agent {
         self
     }
 
-    async fn create_control_plane_client(
-        &self,
-    ) -> Result<ControlPlaneClient<Channel>, Box<dyn std::error::Error>> {
+    async fn create_control_plane_client(&self) -> Result<ControlPlaneClient<Channel>, AgentError> {
         info!("Connecting to control plane with TLS");
 
         let ca_cert_path = std::env::var("VPN9_TLS_CA_CERT_PATH").ok();
@@ -95,14 +92,16 @@ impl VPN9Agent {
     fn build_tls_config(
         domain_override: Option<&str>,
         ca_cert_path: Option<&str>,
-    ) -> Result<ClientTlsConfig, Box<dyn std::error::Error>> {
+    ) -> Result<ClientTlsConfig, AgentError> {
         let domain_name = domain_override.unwrap_or("vpn9-control-plane");
         let mut tls_config = ClientTlsConfig::new().domain_name(domain_name);
 
         if let Some(ca_path) = ca_cert_path {
             info!("Using custom CA certificate from: {}", ca_path);
-            let ca_cert = fs::read(ca_path)
-                .map_err(|e| format!("Failed to read CA certificate file {ca_path}: {e}"))?;
+            let ca_cert = fs::read(ca_path).map_err(|source| AgentError::CaCertificateRead {
+                path: ca_path.to_string(),
+                source,
+            })?;
             let ca_certificate = Certificate::from_pem(ca_cert);
             tls_config = tls_config.ca_certificate(ca_certificate);
         }
@@ -110,7 +109,7 @@ impl VPN9Agent {
         Ok(tls_config)
     }
 
-    pub async fn start(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+    pub async fn start(&mut self) -> Result<(), AgentError> {
         info!(
             "Starting VPN9 Agent version {} with agent_id {}",
             self.agent_version, self.agent_id
@@ -144,10 +143,7 @@ impl VPN9Agent {
         }
     }
 
-    async fn run_once(
-        &self,
-        os_info: &OsInfo,
-    ) -> Result<SessionAction, Box<dyn std::error::Error>> {
+    async fn run_once(&self, os_info: &OsInfo) -> Result<SessionAction, AgentError> {
         let mut client = self.create_control_plane_client().await?;
         let response_stream = self
             .subscribe_to_control_plane(&mut client, os_info)
@@ -160,7 +156,7 @@ impl VPN9Agent {
         &self,
         client: &mut ControlPlaneClient<Channel>,
         os_info: &OsInfo,
-    ) -> Result<Streaming<AgentSubscriptionMessage>, Box<dyn std::error::Error>> {
+    ) -> Result<Streaming<AgentSubscriptionMessage>, AgentError> {
         let request = tonic::Request::new(self.build_subscription_request(os_info));
 
         info!("Subscribing to control plane...");
@@ -193,7 +189,7 @@ impl VPN9Agent {
         &self,
         mut response_stream: Streaming<AgentSubscriptionMessage>,
         health_client: Arc<Mutex<ControlPlaneClient<Channel>>>,
-    ) -> Result<SessionAction, Box<dyn std::error::Error>> {
+    ) -> Result<SessionAction, AgentError> {
         let secure_status = if self.runtime_security.is_secure_mode() {
             "SECURE MODE"
         } else {
@@ -237,7 +233,7 @@ impl VPN9Agent {
                 }
                 AgentEvent::StreamError(status) => {
                     error!(?status, "Control plane subscription stream error");
-                    return Err(Box::new(status));
+                    return Err(AgentError::Grpc(status));
                 }
                 AgentEvent::Heartbeat => {
                     self.log_heartbeat(secure_status, wg_manager.as_ref());
@@ -293,7 +289,7 @@ impl VPN9Agent {
         message: Message,
         wg_manager: &Arc<WireGuardManager>,
         health_client: &Arc<Mutex<ControlPlaneClient<Channel>>>,
-    ) -> Result<Option<SessionAction>, Box<dyn std::error::Error>> {
+    ) -> Result<Option<SessionAction>, AgentError> {
         match message {
             Message::AgentRegistration(registration) => {
                 self.handle_agent_registration(registration, wg_manager);
@@ -325,31 +321,103 @@ impl VPN9Agent {
 
     fn handle_agent_registration(
         &self,
-        registration: vpn9_core::control_plane::AgentRegistration,
+        registration: AgentRegistration,
         wg_manager: &Arc<WireGuardManager>,
     ) {
-        if let Err(_err) = wg_manager.configure_from_registration(&registration) {
-            // WireGuard manager logs detailed errors; keep loop alive
+        info!("🎉 Agent registered successfully!");
+        info!("  Status: {}", registration.status);
+        info!("  Control Plane Public Key: {}", registration.wg_public_key);
+        info!("  WireGuard Listen Port: {}", registration.wg_listen_port);
+
+        let spec = match Self::interface_spec_from_registration(registration) {
+            Ok(spec) => spec,
+            Err(err) => {
+                error!(?err, "❌ Failed to configure WireGuard from registration");
+                error!("The agent will continue running but VPN functionality will be disabled.");
+                return;
+            }
+        };
+
+        match wg_manager.configure(spec) {
+            Ok(()) => {
+                if let Ok(status) = wg_manager.get_interface_status() {
+                    info!("📊 WireGuard Interface Status:\n{}", status);
+                }
+            }
+            Err(err) => {
+                error!(?err, "❌ Failed to configure WireGuard from registration");
+                error!("The agent will continue running but VPN functionality will be disabled.");
+            }
         }
     }
 
-    fn handle_peer_add(
-        &self,
-        peer_req: vpn9_core::control_plane::PeerAdd,
-        wg_manager: &Arc<WireGuardManager>,
-    ) {
-        if let Err(_err) = wg_manager.add_peer_from_request(&peer_req) {
-            // WireGuard manager logs detailed errors; continue processing
+    fn interface_spec_from_registration(
+        registration: AgentRegistration,
+    ) -> Result<InterfaceSpec, AgentError> {
+        let interface_ipv4 = registration.wg_interface_ipv4.trim().to_string();
+        if interface_ipv4.is_empty() {
+            return Err(AgentError::Registration(
+                "Control plane did not provide IPv4 interface address",
+            ));
+        }
+
+        let interface_ipv6 = if registration.wg_interface_ipv6.trim().is_empty() {
+            None
+        } else {
+            Some(registration.wg_interface_ipv6)
+        };
+
+        Ok(InterfaceSpec::new(
+            registration.wg_private_key,
+            registration.wg_public_key,
+            registration.wg_listen_port,
+            interface_ipv4,
+            interface_ipv6,
+        ))
+    }
+
+    fn handle_peer_add(&self, peer_req: PeerAdd, wg_manager: &Arc<WireGuardManager>) {
+        let PeerAdd {
+            agent_id,
+            public_key,
+            allowed_ips,
+            ..
+        } = peer_req;
+        let peer = PeerSpec::new(public_key.clone(), allowed_ips, None);
+
+        if let Err(err) = wg_manager.add_peer(peer) {
+            warn!(
+                ?err,
+                agent_id = %agent_id,
+                public_key = %public_key,
+                "Failed to add WireGuard peer"
+            );
+        } else {
+            info!(
+                "✅ Peer added (agent: {}, public_key: {})",
+                agent_id, public_key
+            );
         }
     }
 
-    fn handle_peer_remove(
-        &self,
-        peer_rm: vpn9_core::control_plane::PeerRemove,
-        wg_manager: &Arc<WireGuardManager>,
-    ) {
-        if let Err(_err) = wg_manager.remove_peer_from_request(&peer_rm) {
-            // WireGuard manager logs detailed errors; continue processing
+    fn handle_peer_remove(&self, peer_rm: PeerRemove, wg_manager: &Arc<WireGuardManager>) {
+        let PeerRemove {
+            agent_id,
+            public_key,
+        } = peer_rm;
+
+        if let Err(err) = wg_manager.remove_peer(&public_key) {
+            warn!(
+                ?err,
+                agent_id = %agent_id,
+                public_key = %public_key,
+                "Failed to remove WireGuard peer"
+            );
+        } else {
+            info!(
+                "✅ Peer removed (agent: {}, public_key: {})",
+                agent_id, public_key
+            );
         }
     }
 
@@ -357,7 +425,7 @@ impl VPN9Agent {
         &self,
         health_check: vpn9_core::control_plane::HealthCheck,
         health_client: &Arc<Mutex<ControlPlaneClient<Channel>>>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), AgentError> {
         debug!(
             "💓 Health check received from control plane (timestamp: {}, agent_id={})",
             health_check.timestamp, health_check.agent_id
@@ -539,14 +607,21 @@ fn handshake_stale_threshold(keepalive: Option<u16>) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::wireguard_manager::PeerSnapshot;
     use std::net::IpAddr;
+    use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
-    use tonic::transport::Channel;
+
+    use tokio::sync::Mutex;
+    use tonic::{Status, transport::Channel};
+    use vpn9_core::control_plane::control_plane_client::ControlPlaneClient;
     use vpn9_core::control_plane::{
-        AgentDisconnect, AgentSubscriptionMessage, HealthCheck, agent_subscription_message::Message,
+        AgentDisconnect, AgentRegistration, AgentSubscriptionMessage, HealthCheck,
+        agent_subscription_message::Message,
     };
+
+    use super::{AgentEvent, SessionAction, VPN9Agent};
+    use crate::secure_system_info::OsInfo;
+    use crate::wireguard_manager::PeerSnapshot;
 
     fn sample_os_info() -> OsInfo {
         OsInfo {
@@ -631,6 +706,42 @@ mod tests {
             SessionAction::Shutdown { reason } => assert_eq!(reason, "maintenance"),
             SessionAction::Reconnect => panic!("expected shutdown"),
         }
+    }
+
+    #[test]
+    fn interface_spec_from_registration_trims_ipv4_and_omits_blank_ipv6() {
+        let registration = AgentRegistration {
+            status: "registered".into(),
+            wg_private_key: "private".into(),
+            wg_public_key: "public".into(),
+            wg_listen_port: 51820,
+            wg_interface_ipv4: " 10.9.0.2/32 ".into(),
+            wg_interface_ipv6: " ".into(),
+        };
+
+        let spec = VPN9Agent::interface_spec_from_registration(registration).unwrap();
+
+        assert_eq!(spec.private_key, "private");
+        assert_eq!(spec.public_key, "public");
+        assert_eq!(spec.listen_port, 51820);
+        assert_eq!(spec.interface_ipv4, "10.9.0.2/32");
+        assert_eq!(spec.interface_ipv6, None);
+    }
+
+    #[test]
+    fn interface_spec_from_registration_rejects_blank_ipv4() {
+        let registration = AgentRegistration {
+            status: "registered".into(),
+            wg_private_key: "private".into(),
+            wg_public_key: "public".into(),
+            wg_listen_port: 51820,
+            wg_interface_ipv4: " ".into(),
+            wg_interface_ipv6: "fd00::2/128".into(),
+        };
+
+        let err = VPN9Agent::interface_spec_from_registration(registration).unwrap_err();
+
+        assert!(matches!(err, crate::AgentError::Registration(_)));
     }
 
     #[tokio::test]

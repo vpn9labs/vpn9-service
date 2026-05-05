@@ -24,9 +24,10 @@ impl AgentId {
         hostname: Option<String>,
     ) -> Self {
         if let Some(candidate) = agent_id_override
-            && let Ok(id) = Uuid::parse_str(candidate.trim()) {
-                return Self(id);
-            }
+            && let Ok(id) = Uuid::parse_str(candidate.trim())
+        {
+            return Self(id);
+        }
 
         if let Some(machine_id) = machine_id {
             let name = format!("vpn9-agent:{}", machine_id.trim());

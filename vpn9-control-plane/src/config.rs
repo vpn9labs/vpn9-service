@@ -4,6 +4,21 @@ use tracing::{info, warn};
 
 use ipnet::{Ipv4Net, Ipv6Net};
 
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("Invalid bind address '{value}': {source}")]
+    BindAddress {
+        value: String,
+        source: std::net::AddrParseError,
+    },
+
+    #[error("TLS certificate file not found: {path}")]
+    TlsCertificateMissing { path: String },
+
+    #[error("TLS key file not found: {path}")]
+    TlsKeyMissing { path: String },
+}
+
 /// Configuration for the VPN9 Control Plane server
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -30,10 +45,15 @@ pub struct Config {
 
 impl Config {
     /// Load configuration from environment variables with sensible defaults
-    pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
-        let bind_address = std::env::var("VPN9_BIND_ADDRESS")
-            .unwrap_or_else(|_| "0.0.0.0:50051".to_string())
-            .parse()?;
+    pub fn from_env() -> Result<Self, ConfigError> {
+        let bind_address_raw =
+            std::env::var("VPN9_BIND_ADDRESS").unwrap_or_else(|_| "0.0.0.0:50051".to_string());
+        let bind_address = bind_address_raw
+            .parse()
+            .map_err(|source| ConfigError::BindAddress {
+                value: bind_address_raw,
+                source,
+            })?;
 
         let current_version = std::env::var("VPN9_CONTROL_PLANE_VERSION").unwrap_or_else(|_| {
             warn!("VPN9_CONTROL_PLANE_VERSION not set, using default: 1.0.0");
@@ -97,14 +117,18 @@ impl Config {
     }
 
     /// Validate the configuration
-    pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn validate(&self) -> Result<(), ConfigError> {
         // Check if TLS files exist
         if !std::path::Path::new(&self.tls_cert_path).exists() {
-            return Err(format!("TLS certificate file not found: {}", self.tls_cert_path).into());
+            return Err(ConfigError::TlsCertificateMissing {
+                path: self.tls_cert_path.clone(),
+            });
         }
 
         if !std::path::Path::new(&self.tls_key_path).exists() {
-            return Err(format!("TLS key file not found: {}", self.tls_key_path).into());
+            return Err(ConfigError::TlsKeyMissing {
+                path: self.tls_key_path.clone(),
+            });
         }
 
         info!("Configuration validation completed successfully");
@@ -125,5 +149,23 @@ impl Default for Config {
             relay_ipv4_pool: Ipv4Net::from_str("10.9.0.0/17").expect("static cidr"),
             relay_ipv6_pool: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, ConfigError};
+
+    #[test]
+    fn validate_reports_missing_tls_certificate_as_typed_error() {
+        let config = Config {
+            tls_cert_path: "/definitely/missing/vpn9/server.crt".to_string(),
+            tls_key_path: "/definitely/missing/vpn9/server.key".to_string(),
+            ..Config::default()
+        };
+
+        let err = config.validate().unwrap_err();
+
+        assert!(matches!(err, ConfigError::TlsCertificateMissing { .. }));
     }
 }

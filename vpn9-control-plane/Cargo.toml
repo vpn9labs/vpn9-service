@@ -17,6 +17,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tonic-build = "0.14.0"
 sha2 = "0.10"
+thiserror = "2.0"
 vpn9-core = { path = "../vpn9-core" }
 redis = { version = "0.32.5", features = ["tokio-comp", "connection-manager"] }
 

@@ -1,12 +1,10 @@
 use std::env;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
-use vpn9_agent::agent::VPN9Agent;
-use vpn9_agent::config::AgentConfig;
-use vpn9_agent::version::get_version_info;
+use vpn9_agent::{AgentConfig, AgentError, VPN9Agent, get_version_info};
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), AgentError> {
     // Initialize tracing subscriber
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
@@ -15,7 +13,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize the default crypto provider for rustls
     rustls::crypto::ring::default_provider()
         .install_default()
-        .map_err(|_| "Failed to install default crypto provider")?;
+        .map_err(|_| AgentError::CryptoProvider)?;
 
     // Support CLI flag for version-only output before we touch configuration
     let args: Vec<String> = env::args().collect();

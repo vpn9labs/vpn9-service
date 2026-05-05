@@ -5,60 +5,50 @@ use redis::aio::ConnectionManager;
 use tokio::sync::{RwLock, broadcast};
 use tracing::{debug, error, info, warn};
 
-#[derive(Debug, Clone)]
-pub struct DeviceRecord {
-    pub id: String,
-    pub user_id: String,
-    pub name: String,
-    pub public_key: String,
-    pub ipv4: String,
-    pub ipv6: String,
-    pub allowed_ips: Vec<String>,
+#[derive(Clone, Debug)]
+pub(crate) struct DeviceRecord {
+    pub(crate) id: String,
+    pub(crate) public_key: String,
+    pub(crate) ipv6: String,
+    pub(crate) allowed_ips: Vec<String>,
 }
 
 impl DeviceRecord {
     fn from_map(mut m: HashMap<String, String>) -> Option<Self> {
-        let id = m.remove("id");
-        let user_id = m.remove("user_id");
-        let name = m.remove("name");
-        let public_key = m.remove("public_key");
-        let ipv4 = m.remove("ipv4");
-        let ipv6 = m.remove("ipv6");
-        let allowed_ips_raw = m.remove("allowed_ips");
+        let id = m.remove("id")?;
+        let _user_id = m.remove("user_id")?;
+        let _name = m.remove("name")?;
+        let public_key = m.remove("public_key")?;
+        let _ipv4 = m.remove("ipv4")?;
+        let ipv6 = m.remove("ipv6")?;
+        let allowed_ips_raw = m.remove("allowed_ips")?;
+        let allowed_ips = allowed_ips_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|allowed_ip| !allowed_ip.is_empty())
+            .map(str::to_string)
+            .collect();
 
-        match (id, user_id, name, public_key, ipv4, ipv6, allowed_ips_raw) {
-            (
-                Some(id),
-                Some(user_id),
-                Some(name),
-                Some(public_key),
-                Some(ipv4),
-                Some(ipv6),
-                Some(allowed_ips_raw),
-            ) => {
-                let allowed_ips = allowed_ips_raw
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>();
-
-                Some(Self {
-                    id,
-                    user_id,
-                    name,
-                    public_key,
-                    ipv4,
-                    ipv6,
-                    allowed_ips,
-                })
-            }
-            _ => None,
-        }
+        Some(Self {
+            id,
+            public_key,
+            ipv6,
+            allowed_ips,
+        })
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum RegistryDiff {
+    Added(DeviceRecord),
+    Removed {
+        public_key: String,
+        device_id: String,
+    },
+}
+
 #[derive(Clone)]
-pub struct DeviceRegistry {
+pub(crate) struct DeviceRegistry {
     conn: ConnectionManager,
     // In-memory indexes
     active_ids: Arc<RwLock<HashSet<String>>>,
@@ -67,17 +57,10 @@ pub struct DeviceRegistry {
     updates_tx: broadcast::Sender<RegistryDiff>,
 }
 
-#[derive(Debug, Clone)]
-pub enum RegistryDiff {
-    Added(DeviceRecord),
-    Removed {
-        public_key: String,
-        device_id: String,
-    },
-}
-
 impl DeviceRegistry {
-    pub async fn new(redis_url: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    pub(crate) async fn new(
+        redis_url: &str,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let client = redis::Client::open(redis_url)?;
         let conn = redis::aio::ConnectionManager::new(client).await?;
         let (updates_tx, _rx) = broadcast::channel(1024);
@@ -90,11 +73,11 @@ impl DeviceRegistry {
         })
     }
 
-    pub fn subscribe_updates(&self) -> broadcast::Receiver<RegistryDiff> {
+    pub(crate) fn subscribe_updates(&self) -> broadcast::Receiver<RegistryDiff> {
         self.updates_tx.subscribe()
     }
 
-    pub async fn full_sync(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pub(crate) async fn full_sync(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let active_ids = self.fetch_active_ids().await?;
         let devices = self.fetch_devices_bulk(&active_ids).await?;
 
@@ -134,7 +117,7 @@ impl DeviceRegistry {
         Ok(())
     }
 
-    pub fn start_polling(self: Arc<Self>, interval_secs: u64) {
+    pub(crate) fn start_polling(self: Arc<Self>, interval_secs: u64) {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
             // Trigger immediately after spawn
@@ -294,28 +277,16 @@ impl DeviceRegistry {
         Ok(result)
     }
 
-    pub async fn is_active(&self, device_id: &str) -> bool {
-        self.active_ids.read().await.contains(device_id)
-    }
-
-    pub async fn get_by_id(&self, device_id: &str) -> Option<DeviceRecord> {
-        self.by_id.read().await.get(device_id).cloned()
-    }
-
-    pub async fn get_by_pubkey(&self, public_key: &str) -> Option<DeviceRecord> {
-        let id = self.by_pubkey.read().await.get(public_key).cloned()?;
-        self.get_by_id(&id).await
-    }
-
-    pub async fn list_all_devices(&self) -> Vec<DeviceRecord> {
+    pub(crate) async fn list_all_devices(&self) -> Vec<DeviceRecord> {
         self.by_id.read().await.values().cloned().collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::collections::HashMap;
+
+    use super::DeviceRecord;
 
     #[test]
     fn test_parse_device_record() {

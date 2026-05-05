@@ -1,28 +1,31 @@
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
+use std::time::Duration;
+
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::time::interval;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, warn};
 
-use vpn9_core::control_plane::{
-    AgentRegistration, AgentSubscriptionMessage, AgentSubscriptionRequest, HealthCheck, PeerAdd,
-    PeerRemove, agent_subscription_message::Message,
-};
+use vpn9_core::control_plane::{AgentSubscriptionMessage, AgentSubscriptionRequest};
 
 use crate::Config;
-use crate::device_registry::RegistryDiff;
-use crate::device_registry::{DeviceRecord, DeviceRegistry};
-use crate::key_manager::{AgentKeys, KeyManager};
+use crate::device_registry::DeviceRegistry;
+use crate::health_lifecycle::{
+    AgentHealthTrackers, AgentLifecycleLock, cleanup_expired_agent_state,
+    cleanup_registration_state, cleanup_session_owned_state, install_health_tracker,
+    remove_session_health_tracker,
+};
+use crate::key_manager::KeyManager;
 use crate::keystore::StrongBoxKeystore;
 use crate::relay_allocator::{InterfaceAssignment, RelayAllocator, RelayAllocatorError};
-
-type AgentHealthTrackers = Arc<RwLock<HashMap<String, Arc<AtomicU32>>>>;
-type AgentLifecycleLock = Arc<Mutex<()>>;
-type AgentSubscriptionSender = mpsc::Sender<Result<AgentSubscriptionMessage, Status>>;
+use crate::subscription_session::{
+    AgentSubscriptionSession, SessionIdentity, SessionState, SessionTransport,
+};
 
 /// Manages agent subscriptions and registrations
 pub struct AgentManager {
@@ -35,38 +38,13 @@ pub struct AgentManager {
 }
 
 impl AgentManager {
-    fn peer_add_message(agent_id: &str, dev: &DeviceRecord) -> AgentSubscriptionMessage {
-        AgentSubscriptionMessage {
-            agent_id: agent_id.to_string(),
-            message: Some(Message::PeerAdd(PeerAdd {
-                agent_id: agent_id.to_string(),
-                public_key: dev.public_key.clone(),
-                allowed_ips: dev.allowed_ips.clone(),
-                ipv6: dev.ipv6.clone(),
-            })),
-        }
-    }
-
-    fn peer_remove_message(agent_id: &str, public_key: &str) -> AgentSubscriptionMessage {
-        AgentSubscriptionMessage {
-            agent_id: agent_id.to_string(),
-            message: Some(Message::PeerRemove(PeerRemove {
-                agent_id: agent_id.to_string(),
-                public_key: public_key.to_string(),
-            })),
-        }
-    }
-
     pub fn new(config: &Config) -> Self {
         Self::new_with_cleanup_with_registry(config, true, None, None)
     }
 
+    #[cfg(test)]
     pub fn new_with_cleanup(config: &Config, start_cleanup: bool) -> Self {
         Self::new_with_cleanup_with_registry(config, start_cleanup, None, None)
-    }
-
-    pub fn new_with_registry(config: &Config, registry: Arc<DeviceRegistry>) -> Self {
-        Self::new_with_cleanup_with_registry(config, true, Some(registry), None)
     }
 
     pub fn new_with_cleanup_with_registry(
@@ -90,7 +68,6 @@ impl AgentManager {
             relay_allocator,
         };
 
-        // Start cleanup task only if requested (for production use)
         if start_cleanup {
             manager.start_cleanup_task();
         }
@@ -104,7 +81,7 @@ impl AgentManager {
         let health_trackers = self.health_trackers.clone();
         let lifecycle_lock = self.lifecycle_lock.clone();
         tokio::spawn(async move {
-            let mut cleanup_interval = interval(Duration::from_secs(60)); // Clean up every minute
+            let mut cleanup_interval = interval(Duration::from_secs(60));
 
             loop {
                 cleanup_interval.tick().await;
@@ -195,7 +172,7 @@ impl AgentManager {
 
             let agent_keys_result = self
                 .key_manager
-                .register_agent(&agent_id, &req.hostname, &req.public_ip, &relay_pub_b64)
+                .register_agent(&agent_id, &req.hostname, &relay_pub_b64)
                 .map_err(|err| err.to_string());
 
             let agent_keys = match agent_keys_result {
@@ -261,20 +238,23 @@ impl AgentManager {
             "Assigned relay WireGuard interface addresses"
         );
 
-        let session = AgentSubscriptionSession {
-            agent_id,
-            tx,
-            agent_keys,
-            relay_private_key: relay_priv_b64,
-            interface_ipv4: interface_ipv4_with_prefix,
-            interface_ipv6: interface_ipv6_with_prefix,
-            key_manager: self.key_manager.clone(),
-            registry: self.registry.clone(),
-            health_trackers: self.health_trackers.clone(),
-            lifecycle_lock: self.lifecycle_lock.clone(),
-            health_counter,
-            relay_allocator: self.relay_allocator.clone(),
-        };
+        let session = AgentSubscriptionSession::new(
+            SessionIdentity::new(
+                agent_id,
+                agent_keys,
+                relay_priv_b64,
+                interface_ipv4_with_prefix,
+                interface_ipv6_with_prefix,
+            ),
+            SessionTransport::new(tx, self.registry.clone()),
+            SessionState::new(
+                self.key_manager.clone(),
+                self.health_trackers.clone(),
+                self.lifecycle_lock.clone(),
+                health_counter,
+                self.relay_allocator.clone(),
+            ),
+        );
 
         tokio::spawn(async move {
             session.run().await;
@@ -288,17 +268,13 @@ impl AgentManager {
         self.key_manager.list_agents()
     }
 
-    /// Get WireGuard keys for a specific agent
-    pub fn get_agent_keys(&self, agent_id: &str) -> Option<AgentKeys> {
-        self.key_manager.get_agent_keys(agent_id)
-    }
-
     /// Remove an agent from the system
     pub async fn remove_agent(&self, agent_id: &str) -> bool {
         self.cleanup_registration_state(agent_id).await
     }
 
     /// Get agent statistics with accurate active/total counts
+    #[cfg(test)]
     pub fn get_agent_stats(&self) -> AgentStats {
         let (active_count, total_count) = self.key_manager.get_agent_counts();
         let active_agents = self.key_manager.list_agents();
@@ -323,7 +299,7 @@ impl AgentManager {
         };
 
         match tracker {
-            Some(counter) if self.key_manager.get_agent_connection(agent_id).is_some() => {
+            Some(counter) if self.key_manager.has_agent_connection(agent_id) => {
                 counter.store(0, Ordering::Relaxed);
                 self.key_manager.update_agent_activity(agent_id);
                 debug!(
@@ -345,231 +321,6 @@ impl AgentManager {
     }
 }
 
-struct AgentSubscriptionSession {
-    agent_id: String,
-    tx: AgentSubscriptionSender,
-    agent_keys: AgentKeys,
-    relay_private_key: String,
-    interface_ipv4: String,
-    interface_ipv6: String,
-    key_manager: KeyManager,
-    registry: Option<Arc<DeviceRegistry>>,
-    health_trackers: AgentHealthTrackers,
-    lifecycle_lock: AgentLifecycleLock,
-    health_counter: Arc<AtomicU32>,
-    relay_allocator: RelayAllocator,
-}
-
-impl AgentSubscriptionSession {
-    async fn run(self) {
-        if !self.send_registration().await {
-            self.cleanup().await;
-            return;
-        }
-
-        if self.seed_existing_peers().await {
-            self.run_health_and_registry_loop().await;
-        }
-
-        warn!(
-            agent_id = %self.agent_id,
-            "Agent subscription ended, cleaning up connection"
-        );
-        self.cleanup().await;
-    }
-
-    async fn send_registration(&self) -> bool {
-        let subscription_msg = AgentSubscriptionMessage {
-            agent_id: self.agent_id.clone(),
-            message: Some(Message::AgentRegistration(AgentRegistration {
-                status: "registered_and_subscribed".to_string(),
-                wg_public_key: self.agent_keys.public_key.clone(),
-                wg_private_key: self.relay_private_key.clone(),
-                wg_listen_port: self.agent_keys.listen_port,
-                wg_interface_ipv4: self.interface_ipv4.clone(),
-                wg_interface_ipv6: self.interface_ipv6.clone(),
-            })),
-        };
-
-        if self.tx.send(Ok(subscription_msg)).await.is_ok() {
-            info!(
-                agent_id = %self.agent_id,
-                "Agent registration completed successfully"
-            );
-            return true;
-        }
-
-        warn!(
-            agent_id = %self.agent_id,
-            "Failed to send registration response - client disconnected"
-        );
-        false
-    }
-
-    async fn seed_existing_peers(&self) -> bool {
-        let Some(registry) = self.registry.as_ref() else {
-            return true;
-        };
-
-        let devices = registry.list_all_devices().await;
-        if devices.is_empty() {
-            debug!(agent_id = %self.agent_id, "No devices found in registry to seed");
-            return true;
-        }
-
-        const SEED_CHUNK_SIZE: usize = 50;
-        info!(
-            agent_id = %self.agent_id,
-            device_count = devices.len(),
-            chunk_size = SEED_CHUNK_SIZE,
-            "Seeding device peers from registry"
-        );
-
-        self.seed_peer_messages(&devices).await
-    }
-
-    async fn seed_peer_messages(&self, devices: &[DeviceRecord]) -> bool {
-        const SEED_CHUNK_SIZE: usize = 50;
-        for chunk in devices.chunks(SEED_CHUNK_SIZE) {
-            for dev in chunk {
-                let msg = AgentManager::peer_add_message(&self.agent_id, dev);
-                if self.tx.send(Ok(msg)).await.is_err() {
-                    warn!(agent_id = %self.agent_id, "Client disconnected while seeding peers");
-                    return false;
-                }
-            }
-            tokio::task::yield_now().await;
-        }
-
-        true
-    }
-
-    async fn run_health_and_registry_loop(&self) {
-        let mut health_interval = interval(Duration::from_secs(30));
-        let mut drift_interval = interval(Duration::from_secs(120));
-        let mut updates_rx = self.registry.as_ref().map(|r| r.subscribe_updates());
-
-        loop {
-            tokio::select! {
-                _ = health_interval.tick() => {
-                    if !self.send_health_check().await {
-                        break;
-                    }
-                }
-
-                _ = drift_interval.tick() => {
-                    self.send_drift_peer_adds().await;
-                }
-
-                Some(diff) = async {
-                    match &mut updates_rx {
-                        Some(rx) => rx.recv().await.ok(),
-                        None => None,
-                    }
-                } => {
-                    if !self.forward_registry_diff(diff).await {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    async fn send_health_check(&self) -> bool {
-        let health_check = AgentSubscriptionMessage {
-            agent_id: self.agent_id.clone(),
-            message: Some(Message::HealthCheck(HealthCheck {
-                agent_id: self.agent_id.clone(),
-                timestamp: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64,
-            })),
-        };
-
-        if self.tx.send(Ok(health_check)).await.is_err() {
-            warn!(
-                agent_id = %self.agent_id,
-                "Health check failed - client disconnected"
-            );
-            return false;
-        }
-
-        let missed = self.health_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        if missed > MAX_MISSED_CHECKS {
-            error!(
-                agent_id = %self.agent_id,
-                missed_checks = missed,
-                "Agent failed health checks, removing connection"
-            );
-            return false;
-        }
-
-        true
-    }
-
-    async fn send_drift_peer_adds(&self) {
-        let Some(registry) = self.registry.as_ref() else {
-            return;
-        };
-
-        let devices = registry.list_all_devices().await;
-        for dev in devices {
-            let msg = AgentManager::peer_add_message(&self.agent_id, &dev);
-            if self.tx.send(Ok(msg)).await.is_err() {
-                warn!(agent_id = %self.agent_id, "Client disconnected while sending drift PeerAdd");
-                break;
-            }
-        }
-    }
-
-    async fn forward_registry_diff(&self, diff: RegistryDiff) -> bool {
-        match diff {
-            RegistryDiff::Added(dev) => {
-                info!(agent_id = %self.agent_id, device_pub = %dev.public_key, "Registry add: sending PeerAdd");
-                let msg = AgentManager::peer_add_message(&self.agent_id, &dev);
-                if self.tx.send(Ok(msg)).await.is_err() {
-                    warn!(agent_id = %self.agent_id, "Client disconnected while sending device add");
-                    return false;
-                }
-            }
-            RegistryDiff::Removed {
-                public_key,
-                device_id,
-            } => {
-                info!(agent_id = %self.agent_id, device_pub = %public_key, device_id = %device_id, "Device removed from registry; issuing PeerRemove");
-                let msg = AgentManager::peer_remove_message(&self.agent_id, &public_key);
-                if self.tx.send(Ok(msg)).await.is_err() {
-                    warn!(agent_id = %self.agent_id, "Client disconnected while sending device remove");
-                    return false;
-                }
-            }
-        }
-
-        true
-    }
-
-    async fn cleanup(&self) {
-        let _guard = self.lifecycle_lock.lock().await;
-        if !cleanup_session_owned_state(
-            &self.key_manager,
-            &self.relay_allocator,
-            &self.health_trackers,
-            &self.agent_id,
-            &self.health_counter,
-        )
-        .await
-        {
-            debug!(
-                agent_id = %self.agent_id,
-                "Skipping stale subscription cleanup for superseded agent session"
-            );
-        }
-    }
-}
-
-const MAX_MISSED_CHECKS: u32 = 3;
-
 impl Default for AgentManager {
     fn default() -> Self {
         let config = Config::default();
@@ -578,7 +329,8 @@ impl Default for AgentManager {
 }
 
 /// Statistics about registered agents
-#[derive(Debug, Clone)]
+#[cfg(test)]
+#[derive(Clone, Debug)]
 pub struct AgentStats {
     pub total_agents: usize,
     pub active_agents: usize,
@@ -597,101 +349,34 @@ fn relay_allocator_error_to_status(err: RelayAllocatorError) -> Status {
     }
 }
 
-async fn remove_health_tracker(health_trackers: &AgentHealthTrackers, agent_id: &str) {
-    let mut trackers = health_trackers.write().await;
-    trackers.remove(agent_id);
-}
-
-async fn cleanup_registration_state(
-    key_manager: &KeyManager,
-    relay_allocator: &RelayAllocator,
-    health_trackers: &AgentHealthTrackers,
-    agent_id: &str,
-) -> bool {
-    remove_health_tracker(health_trackers, agent_id).await;
-
-    let removed = key_manager.remove_agent_keys(agent_id);
-    if removed {
-        relay_allocator.release(agent_id);
-    }
-    removed
-}
-
-async fn install_health_tracker(
-    health_trackers: &AgentHealthTrackers,
-    agent_id: &str,
-    session_counter: Arc<AtomicU32>,
-) {
-    let mut trackers = health_trackers.write().await;
-    trackers.insert(agent_id.to_string(), session_counter);
-}
-
-async fn remove_session_health_tracker(
-    health_trackers: &AgentHealthTrackers,
-    agent_id: &str,
-    session_counter: &Arc<AtomicU32>,
-) -> bool {
-    let mut trackers = health_trackers.write().await;
-    let Some(active_counter) = trackers.get(agent_id) else {
-        return false;
-    };
-
-    if !Arc::ptr_eq(active_counter, session_counter) {
-        return false;
-    }
-
-    trackers.remove(agent_id);
-    true
-}
-
-async fn cleanup_session_owned_state(
-    key_manager: &KeyManager,
-    relay_allocator: &RelayAllocator,
-    health_trackers: &AgentHealthTrackers,
-    agent_id: &str,
-    session_counter: &Arc<AtomicU32>,
-) -> bool {
-    if !remove_session_health_tracker(health_trackers, agent_id, session_counter).await {
-        return false;
-    }
-
-    let removed = key_manager.remove_agent_keys(agent_id);
-    if removed {
-        relay_allocator.release(agent_id);
-    }
-    true
-}
-
-async fn remove_health_trackers(health_trackers: &AgentHealthTrackers, agent_ids: &[String]) {
-    let mut trackers = health_trackers.write().await;
-    for agent_id in agent_ids {
-        trackers.remove(agent_id);
-    }
-}
-
-async fn cleanup_expired_agent_state(
-    key_manager: &KeyManager,
-    relay_allocator: &RelayAllocator,
-    health_trackers: &AgentHealthTrackers,
-    lifecycle_lock: &AgentLifecycleLock,
-) -> Vec<String> {
-    let _guard = lifecycle_lock.lock().await;
-    let expired_agents = key_manager.cleanup_expired_agents();
-    if expired_agents.is_empty() {
-        return expired_agents;
-    }
-
-    remove_health_trackers(health_trackers, &expired_agents).await;
-    relay_allocator.cleanup(&expired_agents);
-    expired_agents
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::HashMap;
     use std::str::FromStr;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    use std::time::{Duration, SystemTime};
 
     use ipnet::Ipv4Net;
+    use tokio::sync::{Mutex, RwLock, mpsc};
+    use tonic::Request;
+    use vpn9_core::control_plane::AgentSubscriptionRequest;
+
+    use super::AgentManager;
+    use crate::Config;
+    use crate::device_registry::DeviceRecord;
+    use crate::health_lifecycle::{
+        AgentHealthTrackers, AgentLifecycleLock, cleanup_expired_agent_state,
+        install_health_tracker,
+    };
+    use crate::key_manager::{AgentKeys, KeyManager};
+    use crate::relay_allocator::RelayAllocator;
+    use crate::subscription_session::{
+        AgentSubscriptionSender, AgentSubscriptionSession, SessionIdentity, SessionState,
+        SessionTransport,
+    };
 
     fn make_agent_manager() -> AgentManager {
         let config = Config::default();
@@ -714,10 +399,7 @@ mod tests {
     fn device_record(id: usize) -> DeviceRecord {
         DeviceRecord {
             id: format!("device-{id}"),
-            user_id: "user-1".to_string(),
-            name: format!("Device {id}"),
             public_key: format!("device-{id}-public-key"),
-            ipv4: format!("10.0.0.{id}"),
             ipv6: format!("fd00::{id}"),
             allowed_ips: vec![format!("10.0.0.{id}/32")],
         }
@@ -736,24 +418,13 @@ mod tests {
         tx: AgentSubscriptionSender,
         relay_allocator: RelayAllocator,
     ) -> AgentSubscriptionSession {
-        AgentSubscriptionSession {
-            agent_id: "agent-1".to_string(),
+        test_subscription_session_with_state(
             tx,
-            agent_keys: AgentKeys {
-                private_key: String::new(),
-                public_key: "agent-public-key".to_string(),
-                listen_port: 51820,
-            },
-            relay_private_key: String::new(),
-            interface_ipv4: "10.9.0.1/24".to_string(),
-            interface_ipv6: String::new(),
-            key_manager: KeyManager::new(),
-            registry: None,
-            health_trackers: Arc::new(RwLock::new(HashMap::new())),
-            lifecycle_lock: Arc::new(Mutex::new(())),
-            health_counter: Arc::new(AtomicU32::new(0)),
+            KeyManager::new(),
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(AtomicU32::new(0)),
             relay_allocator,
-        }
+        )
     }
 
     fn test_subscription_session_with_state(
@@ -781,24 +452,26 @@ mod tests {
         health_counter: Arc<AtomicU32>,
         relay_allocator: RelayAllocator,
     ) -> AgentSubscriptionSession {
-        AgentSubscriptionSession {
-            agent_id: "agent-1".to_string(),
-            tx,
-            agent_keys: AgentKeys {
-                private_key: String::new(),
-                public_key: "agent-public-key".to_string(),
-                listen_port: 51820,
-            },
-            relay_private_key: String::new(),
-            interface_ipv4: "10.9.0.1/24".to_string(),
-            interface_ipv6: String::new(),
-            key_manager,
-            registry: None,
-            health_trackers,
-            lifecycle_lock,
-            health_counter,
-            relay_allocator,
-        }
+        AgentSubscriptionSession::new(
+            SessionIdentity::new(
+                "agent-1".to_string(),
+                AgentKeys {
+                    public_key: "agent-public-key".to_string(),
+                    listen_port: 51820,
+                },
+                String::new(),
+                "10.9.0.1/24".to_string(),
+                String::new(),
+            ),
+            SessionTransport::new(tx, None),
+            SessionState::new(
+                key_manager,
+                health_trackers,
+                lifecycle_lock,
+                health_counter,
+                relay_allocator,
+            ),
+        )
     }
 
     #[test]
@@ -806,6 +479,7 @@ mod tests {
         let agent_manager = make_agent_manager();
         let stats = agent_manager.get_agent_stats();
         assert_eq!(stats.total_agents, 0);
+        assert!(stats.registered_agents.is_empty());
     }
 
     #[test]
@@ -820,9 +494,9 @@ mod tests {
         let manager = make_agent_manager();
         manager
             .key_manager
-            .register_agent("agent-1", "host-a", "203.0.113.1", "agent-1-public-key")
+            .register_agent("agent-1", "host-a", "agent-1-public-key")
             .expect("register agent");
-        let counter = std::sync::Arc::new(AtomicU32::new(2));
+        let counter = Arc::new(AtomicU32::new(2));
         {
             let mut trackers = manager.health_trackers.write().await;
             trackers.insert("agent-1".to_string(), counter.clone());
@@ -863,7 +537,7 @@ mod tests {
     async fn stale_subscription_cleanup_does_not_remove_newer_registration_state() {
         let key_manager = KeyManager::new();
         key_manager
-            .register_agent("agent-1", "old-host", "203.0.113.1", "old-public-key")
+            .register_agent("agent-1", "old-host", "old-public-key")
             .expect("register old session");
         let relay_allocator = test_relay_allocator();
         let original_assignment = relay_allocator
@@ -885,7 +559,7 @@ mod tests {
         );
 
         key_manager
-            .register_agent("agent-1", "new-host", "203.0.113.2", "new-public-key")
+            .register_agent("agent-1", "new-host", "new-public-key")
             .expect("register new session");
 
         old_session.cleanup().await;
@@ -913,7 +587,7 @@ mod tests {
     async fn new_session_token_blocks_old_cleanup_before_key_registration_is_replaced() {
         let key_manager = KeyManager::new();
         key_manager
-            .register_agent("agent-1", "old-host", "203.0.113.1", "old-public-key")
+            .register_agent("agent-1", "old-host", "old-public-key")
             .expect("register old session");
         let relay_allocator = test_relay_allocator();
         let original_assignment = relay_allocator
@@ -960,7 +634,7 @@ mod tests {
     async fn lifecycle_lock_serializes_reconnect_transition_against_old_cleanup() {
         let key_manager = KeyManager::new();
         key_manager
-            .register_agent("agent-1", "old-host", "203.0.113.1", "old-public-key")
+            .register_agent("agent-1", "old-host", "old-public-key")
             .expect("register old session");
         let relay_allocator = test_relay_allocator();
         let original_assignment = relay_allocator
@@ -992,7 +666,7 @@ mod tests {
 
         install_health_tracker(&health_trackers, "agent-1", new_counter.clone()).await;
         key_manager
-            .register_agent("agent-1", "new-host", "203.0.113.2", "new-public-key")
+            .register_agent("agent-1", "new-host", "new-public-key")
             .expect("register new session");
         drop(reconnect_guard);
         cleanup_task.await.expect("cleanup task should finish");
@@ -1076,9 +750,11 @@ mod tests {
 
     #[tokio::test]
     async fn subscribe_agent_cleans_registration_state_when_relay_pool_is_exhausted() {
-        let mut config = Config::default();
-        config.relay_ipv4_pool = Ipv4Net::from_str("10.9.0.0/30").expect("valid cidr");
-        config.redis_url = "redis://127.0.0.1:0".to_string();
+        let config = Config {
+            relay_ipv4_pool: Ipv4Net::from_str("10.9.0.0/30").expect("valid cidr"),
+            redis_url: "redis://127.0.0.1:0".to_string(),
+            ..Default::default()
+        };
         let manager = AgentManager::new_with_cleanup(&config, false);
 
         let first = manager

@@ -11,6 +11,7 @@ homepage.workspace = true
 [dependencies]
 base64 = "0.22"
 defguard_wireguard_rs = "0.7.5"
+http = "1"
 libc = "0.2.177"
 reqwest = "0.12.24"
 serde = { version = "1.0.219", features = ["derive"] }

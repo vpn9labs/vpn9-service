@@ -1,7 +1,7 @@
-use vpn9_control_plane::{Config, TlsServerBuilder, server::TlsServer};
+use vpn9_control_plane::{Config, TlsServer, TlsServerBuilder, TlsServerError};
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), TlsServerError> {
     // Initialize logging and crypto providers
     TlsServer::init_logging();
     TlsServer::init_crypto()?;
